@@ -1,0 +1,229 @@
+#!/data/data/com.termux/files/usr/bin/env sh
+
+_tl_show_help() {
+    printf "Launch Android Apps from Termux
+
+    Syntax:
+    %s [OPTION] [PATTERN]
+    Options:
+    -u update app cache
+    -c check and clean corrupted cache
+    -s soft-stop background app processes
+    -k force-close app (requires root or adb)
+    -f open file via termux_opener
+    " "$1"
+}
+
+_tl_clean_cache() {
+    local cachefile="$1"
+    local tmp
+
+    if [ ! -f "$cachefile" ]; then
+        printf "No cache file found at %s\n" "$cachefile" >&2
+        return 1
+    fi
+
+    tmp=$(mktemp)
+    # Keep only valid "Label (package/activity)" lines; drop empty or malformed entries
+    grep -E '^.+ \([a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+/[^ )]+\)$' "$cachefile" > "$tmp" || :
+
+    if ! cmp -s "$cachefile" "$tmp"; then
+        diff "$cachefile" "$tmp" | grep "<\|>" || :
+        mv "$tmp" "$cachefile"
+        printf "Cleaned corrupted entries from cache.\n"
+    else
+        rm -f "$tmp"
+        printf "Cache is clean.\n"
+    fi
+}
+
+_tl_update_cache() {
+    local cachefile="$1"
+    local user="$2"
+    local old new launchable_tmp apk_map_tmp old_tmp new_tmp
+
+    mkdir -p "$(dirname "$cachefile")"
+    if [ -f "$cachefile" ]; then
+        old=$(cat "$cachefile")
+    else
+        old=""
+    fi
+
+    launchable_tmp=$(mktemp)
+    apk_map_tmp=$(mktemp)
+    old_tmp=$(mktemp)
+    new_tmp=$(mktemp)
+    trap 'rm -f "$launchable_tmp" "$apk_map_tmp" "$old_tmp" "$new_tmp"; trap - EXIT INT TERM' EXIT INT TERM
+
+    # Resolve package/activity directly; multi-alias apps fail with am start -p or resolve-activity
+    cmd package query-activities --user "$user" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+        | awk '
+            /ActivityInfo:/ { act="" }
+            /name=/ && act == "" { sub(/.*name=/, ""); sub(/[[:space:]].*/, ""); act=$0 }
+            /packageName=/ && act != "" {
+                sub(/.*packageName=/, ""); sub(/[[:space:]].*/, "")
+                if (!seen[$0]++) print $0 "\t" act
+                act=""
+            }
+        ' \
+        | sort -t '	' -k1,1 > "$launchable_tmp"
+
+    pm list packages -f \
+        | awk -F'=' '/^package:/ { pkg=$NF; path=substr($0, 9, length($0)-length(pkg)-9); print pkg "\t" path }' \
+        | sort -t '	' -k1,1 > "$apk_map_tmp"
+
+    join -t '	' -j 1 "$launchable_tmp" "$apk_map_tmp" \
+        | xargs -d '\n' -n 1 -P "$(nproc 2>/dev/null || echo 4)" sh -c '
+            pkg="${1%%	*}"
+            rest="${1#*	}"
+            act="${rest%%	*}"
+            apk="${rest#*	}"
+            label=$(aapt dump badging "$apk" 2>/dev/null | sed -n "s/^application-label:'\''\(.*\)'\''/\1/p" | head -n 1)
+            [ -n "$pkg" ] && [ -n "$act" ] && printf "%s (%s/%s)\n" "${label:-$pkg}" "$pkg" "$act"
+        ' _ \
+        | sort -f > "$cachefile"
+
+    new=$(cat "$cachefile")
+    printf "%s\n" "$old" > "$old_tmp"
+    printf "%s\n" "$new" > "$new_tmp"
+    diff "$old_tmp" "$new_tmp" | grep "<\|>" || :
+
+    rm -f "$launchable_tmp" "$apk_map_tmp" "$old_tmp" "$new_tmp"
+    trap - EXIT INT TERM
+}
+
+_tl_soft_stop() {
+    local app="$1"
+    local selection="$2"
+    local user="$3"
+
+    printf "Stopping %s\n" "$selection"
+    am kill --user "$user" "$app" >/dev/null 2>&1
+}
+
+_tl_force_stop() {
+    local app="$1"
+    local selection="$2"
+    local user="$3"
+
+    # Termux lacks FORCE_STOP_PACKAGES; requires root or an active ADB session
+    if command -v su >/dev/null 2>&1 && su -c true >/dev/null 2>&1; then
+        printf "Force-closing %s\n" "$selection"
+        su -c "am force-stop --user '$user' '$app'"
+    elif command -v adb >/dev/null 2>&1 && adb get-state >/dev/null 2>&1; then
+        printf "Force-closing %s\n" "$selection"
+        adb shell am force-stop --user "$user" "$app"
+    else
+        printf "Force-close requires root (su) or a connected ADB device.\n" >&2
+        return 1
+    fi
+}
+
+termux_launcher() {
+    local OPTIND=1
+    local action="launch"
+    local cachefile="$HOME/.config/termux-launcher/cache"
+    local name="termux_launcher"
+    local user
+    local opt pattern selection component app
+
+    # Fails without INTERACT_ACROSS_USERS, so user needs to be resolved explicitly
+    user=$(($(id -u) / 100000))
+
+    while getopts "h?ucskf" opt; do
+        case "$opt" in
+            h|\?)
+                _tl_show_help "$name"
+                return 0
+                ;;
+            u)  action="update"
+                ;;
+            c)  action="clean"
+                ;;
+            s)  action="stop"
+                ;;
+            k)  action="kill"
+                ;;
+            f)  shift $((OPTIND - 1))
+                if command -v termux_opener >/dev/null 2>&1; then
+                    termux_opener "$@"
+                    return $?
+                else
+                    printf "termux_opener is not loaded. Source termux-opener first.\n" >&2
+                    return 1
+                fi
+                ;;
+        esac
+    done
+
+    shift $((OPTIND - 1))
+    pattern="$*"
+
+    case "$action" in
+        update)
+            _tl_update_cache "$cachefile" "$user"
+            return 0
+            ;;
+        clean)
+            _tl_clean_cache "$cachefile"
+            return $?
+            ;;
+    esac
+
+    if ! command -v fzf >/dev/null 2>&1; then
+        printf "fzf is required. Install it with: pkg install fzf\n" >&2
+        return 1
+    fi
+
+    if [ ! -s "$cachefile" ]; then
+        printf "Building app cache...\n"
+        _tl_update_cache "$cachefile" "$user" >/dev/null
+    fi
+
+    if [ -z "$pattern" ]; then
+        selection=$(fzf < "$cachefile")
+    else
+        selection=$(fzf -q "$pattern" -1 -0 < "$cachefile")
+    fi
+
+    if [ -z "$selection" ]; then
+        [ -n "$pattern" ] && printf "No app matching '%s'. Try '%s -u' to refresh cache.\n" "$pattern" "$name" >&2
+        return 1
+    fi
+
+    component=$(printf "%s\n" "$selection" | sed -n 's/.*(\([^)]*\))$/\1/p')
+    app="${component%%/*}"
+
+    if [ -z "$component" ] || [ -z "$app" ]; then
+        return 1
+    fi
+
+    case "$action" in
+        stop)
+            _tl_soft_stop "$app" "$selection" "$user"
+            ;;
+        kill)
+            _tl_force_stop "$app" "$selection" "$user"
+            ;;
+        *)
+            printf "Opening %s\n" "$selection"
+            am start --user "$user" -n "$component" >/dev/null 2>&1
+            ;;
+    esac
+}
+
+alias launch='termux_launcher'
+
+_tl_sourced=0
+if [ -n "$ZSH_VERSION" ]; then
+    case "$ZSH_EVAL_CONTEXT" in *:file*) _tl_sourced=1 ;; esac
+elif [ -n "$BASH_VERSION" ]; then
+    [ "${BASH_SOURCE[0]}" != "$0" ] && _tl_sourced=1
+fi
+
+if [ "$_tl_sourced" -eq 0 ]; then
+    unset _tl_sourced
+    termux_launcher "$@"
+    exit $?
+fi
+unset _tl_sourced

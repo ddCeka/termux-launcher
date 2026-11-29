@@ -1,0 +1,180 @@
+#!/data/data/com.termux/files/usr/bin/env sh
+
+_to_show_help() {
+    printf "Open files from Termux using Android apps
+
+    Syntax:
+    %s [OPTION] [PATTERN]
+    Options:
+    -a choose target Android app from termux-launcher cache
+    -c force Android chooser dialog
+    -h show this help
+    " "$1"
+}
+
+_to_detect_mime() {
+    local ext
+    ext=$(printf "%s" "${1##*.}" | tr '[:upper:]' '[:lower:]')
+    case "$ext" in
+        txt|log|md|sh|py|js|json|xml|yaml|yml|toml|ini|conf|cfg|csv)
+            printf "text/plain"
+            ;;
+        html|htm)
+            printf "text/html"
+            ;;
+        pdf)
+            printf "application/pdf"
+            ;;
+        jpg|jpeg)
+            printf "image/jpeg"
+            ;;
+        png)
+            printf "image/png"
+            ;;
+        gif)
+            printf "image/gif"
+            ;;
+        webp)
+            printf "image/webp"
+            ;;
+        mp4|mkv|webm)
+            printf "video/*"
+            ;;
+        mp3|ogg|flac|wav|m4a|opus)
+            printf "audio/*"
+            ;;
+        apk)
+            printf "application/vnd.android.package-archive"
+            ;;
+        zip)
+            printf "application/zip"
+            ;;
+        *)
+            if command -v file >/dev/null 2>&1; then
+                file --mime-type -b "$1" 2>/dev/null || printf "*/*"
+            else
+                printf "*/*"
+            fi
+            ;;
+    esac
+}
+
+_to_resolve_uri() {
+    local filepath
+    filepath=$(realpath "$1" 2>/dev/null || readlink -f "$1")
+    # TermuxOpenReceiver$ContentProvider reads uri.getPath() as the full filesystem path
+    printf "content://com.termux.files%s" "$filepath" | sed 's/ /%20/g'
+}
+
+_to_pick_app() {
+    local cachefile="$HOME/.config/termux-launcher/cache"
+    local selection app
+
+    if [ ! -s "$cachefile" ]; then
+        if command -v termux_launcher >/dev/null 2>&1; then
+            printf "Building app cache...\n" >&2
+            termux_launcher -u >/dev/null
+        else
+            printf "App cache not found at %s. Run termux_launcher -u first.\n" "$cachefile" >&2
+            return 1
+        fi
+    fi
+
+    selection=$(fzf < "$cachefile")
+    [ -z "$selection" ] && return 1
+
+    app=$(printf "%s\n" "$selection" | sed -n 's/.*(\([^)]*\))$/\1/p')
+    printf "%s\n" "${app%%/*}"
+}
+
+termux_opener() {
+    local OPTIND=1
+    local chooser=false
+    local pick_app=false
+    local name="termux_opener"
+    local opt pattern selection pkg uri mime user
+
+    while getopts "h?ca" opt; do
+        case "$opt" in
+            h|\?)
+                _to_show_help "$name"
+                return 0
+                ;;
+            c)
+                chooser=true
+                ;;
+            a)
+                pick_app=true
+                ;;
+        esac
+    done
+
+    shift $((OPTIND - 1))
+    pattern="$*"
+
+    if [ -n "$pattern" ] && [ -f "$pattern" ]; then
+        selection="$pattern"
+    else
+        if ! command -v fzf >/dev/null 2>&1; then
+            printf "fzf is required. Install it with: pkg install fzf\n" >&2
+            return 1
+        fi
+
+        if [ -z "$pattern" ]; then
+            selection=$(find . -maxdepth 4 -type f 2>/dev/null | sed 's|^\./||' | fzf)
+        else
+            selection=$(find . -maxdepth 4 -type f 2>/dev/null | sed 's|^\./||' | fzf -q "$pattern" -1 -0)
+        fi
+    fi
+
+    if [ -z "$selection" ]; then
+        [ -n "$pattern" ] && printf "No file matching '%s'.\n" "$pattern" >&2
+        return 1
+    fi
+
+    if [ "$pick_app" = true ]; then
+        pkg=$(_to_pick_app)
+        [ -z "$pkg" ] && return 1
+
+        uri=$(_to_resolve_uri "$selection")
+        mime=$(_to_detect_mime "$selection")
+        user=$(($(id -u) / 100000))
+
+        printf "Opening %s with %s\n" "$selection" "$pkg"
+        am start --user "$user" \
+            -a android.intent.action.VIEW \
+            -d "$uri" \
+            -t "$mime" \
+            -p "$pkg" \
+            --grant-read-uri-permission >/dev/null 2>&1
+        return $?
+    fi
+
+    if ! command -v termux-open >/dev/null 2>&1; then
+        printf "termux-open is required. Install termux-tools or termux-api.\n" >&2
+        return 1
+    fi
+
+    printf "Opening %s\n" "$selection"
+    if [ "$chooser" = true ]; then
+        termux-open --chooser "$selection"
+    else
+        termux-open "$selection"
+    fi
+}
+
+alias openfile='termux_opener'
+
+_to_sourced=0
+if [ -n "$ZSH_VERSION" ]; then
+    case "$ZSH_EVAL_CONTEXT" in *:file*) _to_sourced=1 ;; esac
+elif [ -n "$BASH_VERSION" ]; then
+    [ "${BASH_SOURCE[0]}" != "$0" ] && _to_sourced=1
+fi
+
+if [ "$_to_sourced" -eq 0 ]; then
+    unset _to_sourced
+    termux_opener "$@"
+    exit $?
+fi
+unset _to_sourced
